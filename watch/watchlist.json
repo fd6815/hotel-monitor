@@ -1,16 +1,6 @@
 {
  "hotels": [
   {
-   "id": "nagoya-marriott",
-   "chain": "marriott",
-   "code": "NGODT",
-   "name": "名古屋萬豪",
-   "city": "名古屋",
-   "mode": "points",
-   "alert_drop": true,
-   "drop_min": 2000
-  },
-  {
    "id": "ic-taipei",
    "chain": "ihg",
    "code": "TPEPI",
