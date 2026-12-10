@@ -125,10 +125,11 @@ def update_marriott(cfg, db, hotels, fetch_day, now=None):
 
 
 async def update_marriott_official(cfg, db, hotels, fetch_day, now=None):
-    """萬豪監控日期每 8 小時（07、15、23 點起算）用官網月曆 API 查一次；失敗等下一輪，被封鎖就等到下一個 07:00。回傳要通知的訊息。"""
+    """萬豪監控日期每 marriott_official_hours（預設 4）小時（從 07:00 起算）用官網月曆 API 查一次；失敗等下一輪，被封鎖就等到下一個 07:00。回傳要通知的訊息。"""
     now = now or datetime.now()
     shifted = now - timedelta(hours=7)   # 一天從 07:00 算起
     blocked_key = f"maroff-blocked:{shifted.date()}"
+    step = int(cfg.get("marriott_official_hours", 4))
     if cfg.get("marriott_api") or db.was_sent(blocked_key):
         return []
     targets = {}
@@ -136,7 +137,7 @@ async def update_marriott_official(cfg, db, hotels, fetch_day, now=None):
         if m.get("kind") == "cash" or not any(h["id"] == m["hotel"] and h["chain"] == "marriott" for h in hotels):
             continue   # 官網只查點數；現金門檻用 ustatz 的現金
         for dd in mon_dates(m, now.date()):
-            key = f"maroff:{shifted.date()}:{shifted.hour // 8}:{m['hotel']}:{dd}"
+            key = f"maroff:{shifted.date()}:{shifted.hour // step}:{m['hotel']}:{dd}"
             if not db.was_sent(key):
                 db.mark_sent(key)
                 targets.setdefault(m["hotel"], set()).add(dd)
@@ -249,6 +250,8 @@ async def collect(cfg, db, hotels, mode, fetch_day, targets=None):
                         if not dates:
                             results[h["id"]] = res
                             continue
+                if counted:   # IHG 逐日 API 不接受當天入住（HTTP 400 VALIDATION_ERROR），只查明天以後
+                    dates = [d for d in dates if d > date.today()]
                 for i, d in enumerate(dates, 1):
                     if counted and db.counter(calls_key) >= cap:
                         print(f"  IHG 今天已查 {cap} 次，達上限，其餘日期明天再查")
@@ -532,6 +535,7 @@ def run_cmd(a, cfg, db, hotels, by_id):
             msgs += alerts.check_year_low(db, cfg, h)
             if a.cmd == "daily":
                 msgs += alerts.check_drops(db, cfg, h, a.fetch_day)
+        msgs += alerts.weekly_summary(db, cfg, hotels)   # 週日 08:00 後一次
     if a.cmd in ("daily", "watch"):
         warning = publish.token_warning(cfg, db)
         if warning:

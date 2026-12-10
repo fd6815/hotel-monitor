@@ -7,9 +7,19 @@ import re
 import time
 import xml.etree.ElementTree as ET
 
+from datetime import datetime, timedelta
+
 import requests
 
-UA = {"User-Agent": "Mozilla/5.0 (hotel-monitor RSS reader)"}
+# 用一般瀏覽器標頭，Cloudflare 比較不會擋（tripplus 偶爾回 403）
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/142.0.0.0 Safari/537.36",
+      "Accept": "application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8"}
+FEED_PAUSE_H = 6          # 來源讀取失敗後暫停幾小時
+TR_DELAY = 1.2            # 翻譯請求間隔（秒）
+TR_BACKFILL = 8           # 每次執行最多補翻幾篇
+_tr_stop = False          # 這次執行翻譯被限流（429）就不再翻
 
 KEEP = re.compile(
     r"\bsale\b|% ?(off|bonus)|\bdiscount|\bpromo|\bdeals?\b|\bflash\b|\bdouble\b|\btriple\b|\b\dx\b|\bbonus\b|\bfree night"
@@ -49,17 +59,47 @@ def _clean(text: str, n: int = 200) -> str:
 
 
 def translate(text: str):
-    """翻成繁體中文（Google 翻譯免費端點，不耗 Claude token）；已是中文或失敗就回傳原文。"""
+    """翻成繁體中文（Google 翻譯免費端點，不耗 Claude token）。
+    已是中文回傳原文；失敗回傳 None（之後 backfill 再補），被限流就停掉這次執行的翻譯。"""
+    global _tr_stop
     if not text or CJK.search(text):
         return text
+    if _tr_stop:
+        return None
+    time.sleep(TR_DELAY)
     try:
         r = requests.get("https://translate.googleapis.com/translate_a/single", timeout=15,
                          params={"client": "gtx", "sl": "auto", "tl": "zh-TW", "dt": "t", "q": text})
+        if r.status_code == 429:
+            _tr_stop = True
+            print("[deals] 翻譯被限流（429），這次先不翻，下次再補")
+            return None
         r.raise_for_status()
-        return "".join(p[0] for p in r.json()[0] if p and p[0]) or text
+        return "".join(p[0] for p in r.json()[0] if p and p[0]) or None
     except Exception as e:  # noqa: BLE001
         print(f"[deals] 翻譯失敗：{e!s:.100}")
-        return text
+        return None
+
+
+def needs_tr(title: str, title_zh) -> bool:
+    """英文標題還沒有翻譯（舊版失敗時存了原文，也算沒翻）。"""
+    return bool(title) and not CJK.search(title) and (not title_zh or title_zh == title)
+
+
+def backfill(db, limit: int = TR_BACKFILL):
+    """補翻之前失敗的文章，每次最多 limit 篇。"""
+    n = 0
+    for r in db.recent_deals(60):
+        if n >= limit or _tr_stop:
+            break
+        if not needs_tr(r["title"], r["title_zh"]):
+            continue
+        n += 1
+        zh = translate(r["title"])
+        if not zh:
+            continue
+        sm = r["summary_zh"]
+        db.update_deal(r["link"], True, zh, sm)
 
 
 def _items(xml_text: str):
@@ -85,7 +125,6 @@ def reclassify(db):
         zh = r["title_zh"]
         if keep and not zh:
             zh = translate(r["title"])
-            time.sleep(0.3)
         db.update_deal(r["link"], keep, zh, r["summary_zh"])
     db.mark_sent("deals-v3")
 
@@ -97,13 +136,18 @@ def check_deals(db, cfg) -> list[str]:
     reclassify(db)
     new = []
     for url in feeds:
+        pause = db.was_sent("deal-pause:" + url)
+        if pause and datetime.strptime(pause, "%Y-%m-%d %H:%M") + timedelta(hours=FEED_PAUSE_H) > datetime.now():
+            continue
         try:
             r = requests.get(url, headers=UA, timeout=20)
             r.raise_for_status()
             items = list(_items(r.text))
         except Exception as e:  # noqa: BLE001
-            print(f"[deals] {url} 讀取失敗：{e}")
+            print(f"[deals] {url} 讀取失敗，暫停 {FEED_PAUSE_H} 小時：{e!s:.120}")
+            db.mark_sent("deal-pause:" + url)
             continue
+        db.clear_sent("deal-pause:" + url)
         src = re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
         src = SOURCE_NAME.get(src, src)
         first = not db.was_sent("deal-src:" + url)
@@ -115,11 +159,12 @@ def check_deals(db, cfg) -> list[str]:
             keep = is_useful(title)
             title_zh = summary_zh = None
             if keep:
-                title_zh, summary_zh = translate(title), translate(_clean(desc))
-                time.sleep(0.3)
+                title_zh = translate(title)
+                summary_zh = translate(_clean(desc)) if title_zh else None
             db.add_deal(link, title, src, pub, keep, title_zh, summary_zh)
             if not first and is_alert(title):
-                new.append(f"- {title_zh or translate(title)}\n  {summary_zh or translate(_clean(desc))}\n  {link}")
+                new.append(f"- {title_zh or title}\n  {summary_zh or _clean(desc)}\n  {link}")
+    backfill(db)
     if not new:
         return []
     return ["【優惠情報】\n" + "\n".join(new[:10])]

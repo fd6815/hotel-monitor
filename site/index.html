@@ -38,6 +38,7 @@ header h1{font-size:19px;margin:0;flex:1;letter-spacing:.02em}
 .seg{display:flex;background:var(--chip);border-radius:10px;padding:2px;margin:0 -0px 4px}
 .seg button{flex:1;border:0;background:none;padding:7px 0;border-radius:8px;font-size:14px;color:var(--muted);cursor:pointer}
 .seg button.on{background:var(--card);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.spark-cap{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);margin-top:2px}
 .topbar{position:sticky;top:0;z-index:5;background:var(--bg);margin:0 -16px;padding:0 16px 6px}
 .cell .p b{font-weight:800}
 .cell .q{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
@@ -158,7 +159,7 @@ nav.tabbar button.on{color:var(--accent)}
     </button>
   </header>
   <div class="seg" id="pmode" role="tablist" aria-label="價格顯示">
-    <button data-m="points">點數</button><button data-m="cash">現金</button><button data-m="both">點數＋現金</button>
+    <button data-m="points">點數</button><button data-m="cash">現金</button><button data-m="both">點數＋現金</button><button data-m="value">點值</button>
   </div>
   </div>
 
@@ -293,7 +294,8 @@ let DIRCHAIN = LS.get("hm-dirchain","all");
 function setDirchain(c){ DIRCHAIN=c; LS.set("hm-dirchain",c); document.querySelectorAll("#dirchain button").forEach(b=>b.classList.toggle("on", b.dataset.c===c)); renderFavs(); if ($("#q").value.trim()) doSearch(); }
 const kfmt = n => n==null ? "" : (n>=1000 ? (n/1000).toFixed(n>=100000?0:1).replace(/\.0$/,"")+"k" : String(n));
 const twd = n => n==null ? "-" : "NT$ "+n.toLocaleString();
-function metric(x){ if (!x || x.s!=="ok") return null; return PMODE==="cash" ? (x.c ?? null) : x.p; }
+// 「點值」模式比的是每萬點價值（越高越好），取負數讓「最小＝最好」的邏輯共用
+function metric(x, mode=PMODE){ if (!x || x.s!=="ok") return null; return mode==="cash" ? (x.c ?? null) : mode==="value" ? (x.v!=null ? -x.v : null) : x.p; }
 function setPmode(m){ PMODE=m; LS.set("hm-pmode",m); document.querySelectorAll("#pmode button").forEach(b=>b.classList.toggle("on", b.dataset.m===m)); renderAll(); }
 
 function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove("show"),2400); }
@@ -361,12 +363,12 @@ function monState(m){
   if (dm && dm.state==="done") return {state:"done", dm};
   return {state: dm ? "watch" : "pending", dm};
 }
-function minOf(h){
+function minOf(h, mode=PMODE){
   if (!h) return null;
-  const ok = Object.entries(h.days||{}).filter(([d,x])=>d>=todayStr && metric(x)!=null);
+  const ok = Object.entries(h.days||{}).filter(([d,x])=>d>=todayStr && metric(x,mode)!=null);
   if (!ok.length) return null;
-  const min = Math.min(...ok.map(([,x])=>metric(x)));
-  return {min, unit: PMODE==="cash" ? "NT$" : ok[0][1].u, dates: ok.filter(([,x])=>metric(x)===min).map(([d])=>d)};
+  const min = Math.min(...ok.map(([,x])=>metric(x,mode)));
+  return {min, unit: mode==="cash" ? "NT$" : ok[0][1].u, dates: ok.filter(([,x])=>metric(x,mode)===min).map(([d])=>d)};
 }
 
 /* ---------- 分頁 ---------- */
@@ -461,7 +463,7 @@ function renderFavs(){
   if (!favs.length){ $("#favs").innerHTML = '<div class="empty-note">這個集團還沒有收藏</div>'; return; }
   $("#favs").innerHTML = favs.map(h=>{
     const d = dataHotel(h.id), mn = minOf(d);
-    const sub = mn ? `最低 ${PMODE==="cash" ? twd(mn.min) : fmt(mn.min, mn.unit)}（${mn.dates.slice(0,2).map(x=>x.slice(5)).join("、")}）` : (d ? "目前沒有可訂日期" : "等待第一次抓價");
+    const sub = mn ? `${PMODE==="value" ? "每萬點最高 "+twd(-mn.min) : "最低 "+(PMODE==="cash" ? twd(mn.min) : fmt(mn.min, mn.unit))}（${mn.dates.slice(0,2).map(x=>x.slice(5)).join("、")}）` : (d ? "目前沒有可訂日期" : "等待第一次抓價");
     return `<div class="row"><div class="main" data-open="${h.id}" style="cursor:pointer">
         <div class="t">${esc(h.name)}</div><div class="s"><span class="badge">${CHAIN[h.chain]||h.chain}</span>${esc(h.code)}　${sub}</div></div>
       <label class="toggle" title="降價提示"><input type="checkbox" data-drop="${h.id}" ${h.alert_drop!==false?"checked":""}><span></span></label>
@@ -509,8 +511,8 @@ function renderCal(){
   const vr = h && h.value_range;
   $("#sum").innerHTML = `<div><div class="name">${esc(wh.name||h?.name||curHotel)}</div>
       <div class="meta">${CHAIN[wh.chain]||h?.chain||""} ${esc(wh.code||h?.code||"")}${h&&h.last?(isMarriott(curHotel)?" · 讀取 ":" · 抓取 ")+esc(h.last):" · 等待第一次抓價"}</div>
-      ${vr?`<div class="meta">每萬點價值 NT$ ${vr[0].toLocaleString()}–${vr[1].toLocaleString()}</div>`:""}</div>
-    <div class="best">${min!=null?`<div class="meta">已查日期最低${PMODE==="cash"?"現金":""}</div><b>${PMODE==="cash"?twd(min):fmt(min,unit)}</b><div class="meta">${best.slice(0,3).map(d=>d.slice(5)).join("、")}${best.length>3?" 等":""}</div>`:""}</div>`;
+      ${PMODE==="value"?`<div class="meta">點值＝每萬點換多少台幣（現金÷點數），越高越划算，粗體＝划算</div>`:vr?`<div class="meta">每萬點價值 NT$ ${vr[0].toLocaleString()}–${vr[1].toLocaleString()}</div>`:""}</div>
+    <div class="best">${min!=null?`<div class="meta">${PMODE==="value"?"每萬點最高價值":"已查日期最低"+(PMODE==="cash"?"現金":"")}</div><b>${PMODE==="value"?twd(-min):PMODE==="cash"?twd(min):fmt(min,unit)}</b><div class="meta">${best.slice(0,3).map(d=>d.slice(5)).join("、")}${best.length>3?" 等":""}</div>`:""}</div>`;
   const minM = todayStr.slice(0,7), maxM = addMonths(minM, MAX_MONTHS);
   if (curMonth < minM) curMonth = minM; if (curMonth > maxM) curMonth = maxM;
   const [y, mo] = curMonth.split("-").map(Number), m = mo-1;
@@ -527,15 +529,16 @@ function renderCal(){
     if (key < todayStr){ html += `<div class="${cls} past"><span class="d">${d}</span></div>`; continue; }
     let p="", c="", q="";
     if (x){
-      if (x.s==="sold_out" || x.s==="premium") { c = '<span class="sold">搶空</span>'; if (PMODE!=="points" && x.c) q = kfmt(x.c); }
+      if (x.s==="sold_out" || x.s==="premium") { c = '<span class="sold">搶空</span>'; if ((PMODE==="cash"||PMODE==="both") && x.c) q = kfmt(x.c); }
       else if (x.s==="ok" && x.p!=null){
         const pts = x.g ? `<b>${x.p}</b>` : String(x.p);
         if (PMODE==="cash") p = x.c!=null ? x.c.toLocaleString() : '<span class="na">–</span>';
+        else if (PMODE==="value") p = x.v!=null ? (x.g ? `<b>${x.v}</b>` : String(x.v)) : '<span class="na">–</span>';
         else p = pts;
         if (PMODE==="both") q = x.c!=null ? "$"+kfmt(x.c) : "";
         const mv = metric(x);
         if (mv!=null){ if (mv===min) cls += " lowest"; else if (mv<=lowCut) cls += " low"; }
-        if (PMODE!=="cash"){
+        if (PMODE==="points" || PMODE==="both"){
           if (x.new) c = '<span class="down">新開</span>';
           else if (x.delta>0) c = `<span class="up">漲${x.delta.toLocaleString()}</span>`;
           else if (x.delta<0) c = `<span class="down">降${(-x.delta).toLocaleString()}</span>`;
@@ -729,7 +732,7 @@ function liveFetch(hid, dates){ const p = LIVE_Q.then(()=>liveFetchNow(hid, date
 async function liveFetchNow(hid, dates){
   const wh = wlHotel(hid)||dataHotel(hid);
   const out = (LIVE[hid] ||= {});
-  const todo = dates.filter(d=>d>=todayStr && !INFLIGHT.has(hid+d) && !(out[d] && Date.now()-out[d].t < LIVE_TTL));
+  const todo = dates.filter(d=>d>todayStr && !INFLIGHT.has(hid+d) && !(out[d] && Date.now()-out[d].t < LIVE_TTL));
   if (!todo.length) return true;
   if (ihgStopReason()) { renderStatus(); return false; }
   todo.forEach(d=>INFLIGHT.add(hid+d));
@@ -850,14 +853,16 @@ function watchPending(){
   }, 20000);
 }
 
-function spark(hist){
+function spark(hist, u){
   const pts = (hist||[]).filter(r=>r[2]==="ok" && r[1]!=null);
   if (pts.length<2) return "";
+  const vs0 = pts.map(r=>r[1]), lo0 = Math.min(...vs0), hi0 = Math.max(...vs0);
+  const cap = `<div class="spark-cap"><span>${pts[0][0].slice(5)}</span><span>${lo0===hi0?"價格沒變 "+fmt(lo0,u):"最低 "+fmt(lo0,u)+"　最高 "+fmt(hi0,u)}</span><span>${pts[pts.length-1][0].slice(5)}</span></div>`;
   const vs = pts.map(r=>r[1]), lo=Math.min(...vs), hi=Math.max(...vs), W=300, H=64, pad=6;
   const xy = pts.map((r,i)=>[pad+i*(W-2*pad)/(pts.length-1), H-pad-(hi===lo?0.5:(r[1]-lo)/(hi-lo))*(H-2*pad)]);
   const d = xy.map((p,i)=>(i?"L":"M")+p[0].toFixed(1)+" "+p[1].toFixed(1)).join(" ");
   const lp = xy[xy.length-1];
-  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"/><circle cx="${lp[0]}" cy="${lp[1]}" r="3.5" fill="var(--accent)"/></svg>`;
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"/><circle cx="${lp[0]}" cy="${lp[1]}" r="3.5" fill="var(--accent)"/></svg>${cap}`;
 }
 function openSheet(html){ $("#sheet").innerHTML = html; $("#sheet").classList.add("open"); $("#scrim").classList.add("open"); }
 function closeSheet(){ $("#sheet").classList.remove("open"); $("#scrim").classList.remove("open"); if (selDay){ selDay=null; if(view==="cal") renderCal(); } }
@@ -882,7 +887,7 @@ function openDay(k){
     else if (x.delta<0) change = `<span class="down">較前次降 ${(-x.delta).toLocaleString()}</span>`;
   }
   const hist = x ? x.h.slice(-6).reverse().map(r=>`${r[0].slice(5)}　${r[2]==="sold_out"?"搶空":fmt(r[1],x.u)}`).join("<br>") : "";
-  const def = mon ? mon.max_price : kind==="cash" ? (x && x.c ? Math.round(x.c/1000)*1000 : 8000) : (x && x.s==="ok" && x.p ? x.p : (minOf(h)||{}).min || 50000);
+  const def = mon ? mon.max_price : kind==="cash" ? (x && x.c ? Math.round(x.c/1000)*1000 : 8000) : (x && x.s==="ok" && x.p ? x.p : (minOf(h,"points")||{}).min || 50000);
   openSheet(`
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
       <div><h3>${esc(wh.name||h?.name||"")}</h3><div class="hist">${k}（${wd}）入住 1 晚</div></div>
@@ -893,7 +898,7 @@ function openDay(k){
       <dt>現金（${isMarriott(curHotel)?"含稅":"未稅"}）</dt><dd>${x.cn!=null ? `${esc(x.cu||"")} ${x.cn.toLocaleString()}　≈ ${twd(x.c)}` : "—"}</dd>
       <dt>每萬點價值${isMarriott(curHotel)?"（含稅計）":""}</dt><dd>${x.v ? "NT$ "+x.v.toLocaleString()+(x.g?'<span class="good">划算</span>':"") : "—"}</dd>
     </dl>` : ""}
-    ${x ? spark(x.h) : ""}
+    ${x ? spark(x.h, x.u) : ""}
     <div class="hist">${hist}</div>
     <div class="sec-title" style="margin-top:16px">${mon ? "監控中" : "加入監控"}<small>${kind==="cash" ? "現金（台幣）" : "點數"}低於門檻時 LINE 通知；切換上方點數／現金可改種類</small></div>
     <div class="field"><label for="thr">${kind==="cash" ? "現金門檻 NT$（低於）" : "點數門檻（低於）"}</label><input id="thr" type="number" inputmode="numeric" step="1000" value="${def}"></div>
@@ -978,7 +983,7 @@ function editMon(m){
   const from = m ? m.date : addDay(todayStr, 1), to = m ? (m.end||m.date) : addDay(todayStr, 30);
   const kind0 = m ? (m.kind||"points") : (PMODE==="cash" ? "cash" : "points");
   const defFor = k => m && (m.kind||"points")===k ? m.max_price
-    : k==="cash" ? Math.round(((minCash(dataHotel(hid))||8000))/1000)*1000 : ((minOf(dataHotel(hid))||{}).min || 50000);
+    : k==="cash" ? Math.round(((minCash(dataHotel(hid))||8000))/1000)*1000 : ((minOf(dataHotel(hid),"points")||{}).min || 50000);
   const opts = (m ? [{id:m.hotel}] : hs).map(h=>`<option value="${esc(h.id)}" ${h.id===hid?"selected":""}>${esc(hotelName(h.id))}</option>`).join("");
   openSheet(`<h3>${m ? (isRange ? "區間監控" : "單日監控") : "新增區間監控"}</h3>
     <div class="hint">${isRange ? `期間內任一天低於門檻就傳 LINE，每天只通知一次，到期才結束。最長 ${MAX_RANGE_DAYS} 天。` : "低於門檻時傳 LINE 通知一次，並標為已完成。"}</div>

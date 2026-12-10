@@ -59,7 +59,7 @@ class FakeBrowser:
 def test_collect():
     mar = [{"id": "m1", "name": "M1", "chain": "marriott", "code": "M1"},
            {"id": "m2", "name": "M2", "chain": "marriott", "code": "M2"}]
-    days = {date.today() + timedelta(days=i) for i in range(3)}
+    days = {date.today() + timedelta(days=i) for i in range(1, 4)}   # IHG 逐日不查當天
     c = {"browser": {"delay_seconds": [0, 0]}, "marriott_api": True}
     tdb = DB(str(tmp / "c.db"))
     saved = run.BrowserFetcher
@@ -131,7 +131,7 @@ def test_collect():
         assert (row["price"], row["cash"], row["cash_unit"]) == (80, 5000, "TWD")
         CalBrowser.mode = "broken"   # 月曆壞了：退回逐日
         asyncio.run(real_collect(c, tdb, ihg[:1], "poll", args.fetch_day, {"i1": many}))
-        assert len(CalBrowser.last.fetch_calls) == 10
+        assert len(CalBrowser.last.fetch_calls) == 9   # 當天不逐日查
         CalBrowser.mode = "denied"   # 被擋：同集團全停
         res = asyncio.run(real_collect(c, tdb, ihg, "poll", args.fetch_day, {"i1": many, "i2": many}))
         assert CalBrowser.last.range_calls == ["i1"] and CalBrowser.last.fetch_calls == []
@@ -316,9 +316,9 @@ st.write("a\nb"); st.write("c\n"); st.write("d\n")
 lines = buf.getvalue().splitlines()
 assert [l[15:] for l in lines] == ["a", "bc", "d"] and lines[0][2] == "-", lines
 
-# 萬豪監控日期每 8 小時查官網：蓋過 ustatz 點數、留現金、ustatz 重讀不蓋回；失敗等下一輪，被封鎖等到下一個 07:00
+# 萬豪監控日期每 N 小時（預設 4，這裡測 8）查官網：蓋過 ustatz 點數、留現金、ustatz 重讀不蓋回；失敗等下一輪，被封鎖等到下一個 07:00
 db7 = DB(str(tmp / "o.db"))
-c7 = {"monitors": [{"hotel": "b", "date": md, "max_price": 60000}, {"hotel": "a", "date": md, "max_price": 60000}]}
+c7 = {"marriott_official_hours": 8, "monitors": [{"hotel": "b", "date": md, "max_price": 60000}, {"hotel": "a", "date": md, "max_price": 60000}]}
 mdd = date.fromisoformat(md)
 db7.save_quote(run.Quote("b", mdd, 62000, "pts", "ok", cash=114000, cash_unit="JPY"), args.fetch_day)
 ranges = []
@@ -445,9 +445,55 @@ for t in ["開箱名古屋萬豪酒店(Nagoya Marriott Assocla Hotel)！", "[Nan
           "Best-Ever Citi AAdvantage Executive Card 125K Bonus Miles Offer", "Am I eligible for the Chase Sapphire Preferred's 75,000-point bonus?"]:
     assert not deals.is_useful(t), t
 assert deals.translate("已是中文") == "已是中文"
+deals.TR_DELAY = 0
 saved_get, deals.requests.get = deals.requests.get, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))
-assert deals.translate("offline") == "offline"
+assert deals.translate("offline") is None   # 失敗回 None，之後補翻，不把原文當翻譯存起來
+
+# 翻譯：429 就停掉這次全部翻譯；之後補翻失敗或存成原文的英文標題；來源失敗暫停 6 小時
+class TrResp:
+    def __init__(self, code, text=""): self.status_code, self.text = code, text
+    def raise_for_status(self):
+        if self.status_code >= 400: raise RuntimeError(self.status_code)
+    def json(self): return [[["譯" + self.text]]]
+tr_calls = []
+def fake_get(url, params=None, **k):
+    if "translate" not in url:
+        return TrResp(403)
+    tr_calls.append(params["q"])
+    return TrResp(429) if params["q"] == "busy" else TrResp(200, params["q"])
+deals.requests.get = fake_get
+assert deals.translate("busy") is None and deals._tr_stop
+assert deals.translate("Hello") is None and tr_calls == ["busy"]   # 被限流後這次不再請求
+deals._tr_stop = False
+dbd = DB(str(tmp / "deals.db"))
+dbd.add_deal("l1", "IHG points sale", "x", "", True, None, None)
+dbd.add_deal("l2", "Avios bonus", "x", "", True, "Avios bonus", None)   # 舊版失敗存了原文
+dbd.add_deal("l3", "中文優惠", "x", "", True, "中文優惠", None)
+deals.backfill(dbd)
+zh = {r["link"]: r["title_zh"] for r in dbd.all_deals()}
+assert zh == {"l1": "譯IHG points sale", "l2": "譯Avios bonus", "l3": "中文優惠"}, zh
+cfgd = {"deals": {"feeds": ["https://feed.example/rss"]}}
+assert deals.check_deals(dbd, cfgd) == [] and dbd.was_sent("deal-pause:https://feed.example/rss")
+n_tr = len(tr_calls)
+deals.requests.get = lambda *a, **k: (_ for _ in ()).throw(AssertionError("暫停中不該讀"))
+assert deals.check_deals(dbd, cfgd) == []
 deals.requests.get = saved_get
+
+# 每週摘要：週日 08:00 後傳一次；60 天最低、和上週比、監控差距
+dbw = DB(str(tmp / "w.db"))
+sun = datetime(2026, 12, 13, 9, 0)
+hw = [{"id": "w", "chain": "ihg", "name": "週報飯店", "mode": "points"}]
+for i, p_ in [(3, 50000), (5, 48000), (70, 30000)]:
+    dbw.save_quote(run.Quote("w", sun.date() + timedelta(days=i), p_, "pts", "ok"), "2026-12-13")
+cw = {"monitors": [{"hotel": "w", "date": str(sun.date() + timedelta(days=3)), "end": str(sun.date() + timedelta(days=5)), "max_price": 45000}]}
+assert alerts.weekly_summary(dbw, cw, hw, sun.replace(hour=7)) == []        # 8 點前不傳
+assert alerts.weekly_summary(dbw, cw, hw, sun - timedelta(days=1)) == []    # 不是週日
+msg = alerts.weekly_summary(dbw, cw, hw, sun)[0]
+assert "48,000 點（12/18）" in msg and "可訂 2/2 天" in msg and "差 3,000" in msg and "上週" not in msg, msg
+assert alerts.weekly_summary(dbw, cw, hw, sun.replace(hour=20)) == []       # 同一週只傳一次
+dbw.save_quote(run.Quote("w", sun.date() + timedelta(days=10), 44000, "pts", "ok"), "2026-12-20")
+msg = alerts.weekly_summary(dbw, cw, hw, sun + timedelta(days=7))[0]
+assert "上週 48,000（↓4,000）" in msg, msg
 
 # lock：程序還在才算忙；程序被中斷留下的 lock 不擋；舊格式依時間判斷
 import os, subprocess

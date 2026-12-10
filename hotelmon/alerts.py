@@ -207,3 +207,68 @@ def check_errors(db, hotel, results, fetch_day) -> list[str]:
             db.mark_sent(key)
             return [f"【抓取失敗】{hotel['name']} 全部日期都失敗：{results[0].note}\n請看 data/debug 截圖，可能需重新登入或調整網址"]
     return []
+
+
+WEEKLY_DAYS = 60   # 每週摘要看未來幾天
+
+
+def weekly_summary(db, cfg, hotels, now=None) -> list[str]:
+    """週日 08:00 後傳一次：每間收藏飯店未來 60 天最低價、和上週比、一年最低；監控離門檻還差多少。"""
+    now = now or datetime.now()
+    if now.weekday() != 6 or now.hour < 8:
+        return []
+    y, w, _ = now.isocalendar()
+    key = f"weekly:{y}-W{w:02d}"
+    if db.was_sent(key):
+        return []
+    today = now.date()
+    end = (today + timedelta(days=WEEKLY_DAYS)).isoformat()
+    lines = [f"【每週摘要】{today:%m/%d}"]
+    for h in hotels:
+        if h["chain"] == "demo":
+            continue
+        snaps = {d: v[0] for d, v in db.snapshots(h["id"], today.isoformat()).items() if d < end}
+        oks = {d: r for d, r in snaps.items() if r["status"] == "ok" and r["price"]}
+        if not oks:
+            lines.append(f"\n{h['name']}：未來 {WEEKLY_DAYS} 天沒有可訂資料")
+            continue
+        low = min(r["price"] for r in oks.values())
+        unit = next(iter(oks.values()))["unit"]
+        days = sorted(d for d, r in oks.items() if r["price"] == low)
+        ds = "、".join(d[5:].replace("-", "/") for d in days[:3]) + (" 等" if len(days) > 3 else "")
+        wk = f"wk:{h['id']}"
+        prev = db.counter(wk)
+        db.set_counter(wk, low)
+        if not prev:
+            diff = ""
+        elif low == prev:
+            diff = "，和上週一樣"
+        else:
+            diff = f"，上週 {prev:,}（{'↓' if low < prev else '↑'}{abs(low - prev):,}）"
+        lines.append(f"\n{h['name']}\n  {WEEKLY_DAYS} 天內最低 {fmt(low, unit)}（{ds}）{diff}\n  可訂 {len(oks)}/{len(snaps)} 天")
+        yl = db.counter(f"low:{h['id']}")
+        if yl and unit == "pts":
+            lines.append(f"  一年內最低紀錄 {yl:,} 點")
+    by_id = {h["id"]: h for h in hotels}
+    rt = fx.rates(cfg) if any(m.get("kind") == "cash" for m in cfg.get("monitors", [])) else {}
+    mons = []
+    for m in cfg.get("monitors", []):
+        h = by_id.get(m["hotel"])
+        rows = mon_rows(db, m, today)
+        if not h or not rows and str(m.get("end") or m["date"]) < today.isoformat():
+            continue
+        vals = [(v, r) for r in rows.values() if (v := mon_value(m, r, rt))]
+        span = str(m["date"])[5:] + (f"~{str(m['end'])[5:]}" if m.get("end") else "")
+        thr = f"NT$ {m['max_price']:,}" if m.get("kind") == "cash" else f"{m['max_price']:,} 點"
+        if not vals:
+            mons.append(f"  {h['name']} {span} < {thr}：還沒有資料")
+            continue
+        v, r = min(vals, key=lambda x: x[0])
+        gap = "已達標" if v <= m["max_price"] else f"差 {v - m['max_price']:,}"
+        cur = f"NT$ {v:,}" if m.get("kind") == "cash" else fmt(v, r["unit"])
+        mons.append(f"  {h['name']} {span} < {thr}：目前 {cur}（{gap}）")
+    if mons:
+        lines.append("\n監控")
+        lines += mons
+    db.mark_sent(key)
+    return ["\n".join(lines)]
